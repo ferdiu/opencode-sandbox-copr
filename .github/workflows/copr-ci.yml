@@ -22,6 +22,8 @@
 name: COPR CI build
 
 on:
+  push:
+    branches: [main]
   schedule:
     - cron: "0 2 * * *"   # 02:00 UTC daily — after most upstream release windows
   workflow_dispatch:        # allow manual trigger from the Actions tab
@@ -210,12 +212,72 @@ jobs:
 
 
 ##############################################################################
-# Job 2: Build opencode (v2 line, and its subpackages) if upstream is ahead of COPR
+# Job 2: Detect package inputs changed by a push to main
+##############################################################################
+  DetectPackageChanges:
+    runs-on: ubuntu-latest
+    outputs:
+      opencode:  ${{ steps.detect.outputs.opencode }}
+      opencode1: ${{ steps.detect.outputs.opencode1 }}
+      greywall:  ${{ steps.detect.outputs.greywall }}
+      greyproxy: ${{ steps.detect.outputs.greyproxy }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ github.repository }}
+          fetch-depth: 0
+
+      - name: Detect changed packages
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          OPENCODE=false
+          OPENCODE1=false
+          GREYWALL=false
+          GREYPROXY=false
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+              CHANGED=$(git diff --name-only "$BEFORE_SHA" "$CURRENT_SHA")
+            else
+              CHANGED=$(git diff-tree --no-commit-id --name-only -r --root "$CURRENT_SHA")
+            fi
+
+            PACKAGES=$(printf '%s\n' "$CHANGED" | python3 bin/build_policy.py changed)
+            for package in $PACKAGES; do
+              case "$package" in
+                opencode)  OPENCODE=true ;;
+                opencode1) OPENCODE1=true ;;
+                greywall)  GREYWALL=true ;;
+                greyproxy) GREYPROXY=true ;;
+              esac
+            done
+          fi
+
+          echo "opencode=$OPENCODE"     >> "$GITHUB_OUTPUT"
+          echo "opencode1=$OPENCODE1"   >> "$GITHUB_OUTPUT"
+          echo "greywall=$GREYWALL"     >> "$GITHUB_OUTPUT"
+          echo "greyproxy=$GREYPROXY"   >> "$GITHUB_OUTPUT"
+
+##############################################################################
+# Job 3: Build opencode (v2 line, and its subpackages) if upstream is ahead of COPR
 ##############################################################################
   BuildOpencode:
-    needs: GetLatestVersions
+    needs:
+      - GetLatestVersions
+      - DetectPackageChanges
     runs-on: ubuntu-latest
     container: fedora:latest
+    concurrency:
+      group: copr-build-opencode
+      cancel-in-progress: false
 
     steps:
       - name: Checkout repository
@@ -243,19 +305,14 @@ jobs:
         run: |
           set -euo pipefail
           UPSTREAM="${{ needs.GetLatestVersions.outputs.OPENCODE_V2_VERSION }}"
+          PACKAGE_CHANGED="${{ needs.DetectPackageChanges.outputs.opencode }}"
 
           # Skip only this package if the upstream version could not be resolved
           if [ -z "$UPSTREAM" ]; then
             echo "skipping: could not resolve upstream version"
-            echo "START_BUILD=false" >> "$GITHUB_ENV"
-            exit 0
-          fi
-
-          # Force rebuild if requested manually
-          if [ "${{ github.event.inputs.force_rebuild }}" = "true" ]; then
-            echo "Force rebuild requested — skipping version check"
-            echo "START_BUILD=true" >> "$GITHUB_ENV"
-            echo "OPENCODE_BUILD_VERSION=$UPSTREAM" >> "$GITHUB_ENV"
+            echo "BUILD=false" >> "$GITHUB_ENV"
+            echo "BUILD_VERSION=" >> "$GITHUB_ENV"
+            echo "BUILD_RELEASE=0" >> "$GITHUB_ENV"
             exit 0
           fi
 
@@ -268,26 +325,34 @@ jobs:
           echo "Upstream : $UPSTREAM"
           echo "COPR     : ${COPR_VERSION:-<none>}"
 
-          # Normalise to zero-padded integers for comparison (handles x.y.z)
-          norm() { echo "$1" | awk -F. '{printf "%05d%05d%05d\n", $1, $2, $3}'; }
+          # Manual force input is empty on push/schedule events; treat only
+          # an explicit "true" as a force rebuild.
+          FORCE="${{ github.event.inputs.force_rebuild }}"
+          [ "$FORCE" = "true" ] || FORCE=false
 
-          if [ -z "$COPR_VERSION" ] || [ "$(norm "$UPSTREAM")" -gt "$(norm "${COPR_VERSION%-*}")" ]; then
-            echo "START_BUILD=true" >> "$GITHUB_ENV"
-            echo "OPENCODE_BUILD_VERSION=$UPSTREAM" >> "$GITHUB_ENV"
-            echo "→ COPR build needed"
-          else
-            echo "START_BUILD=false" >> "$GITHUB_ENV"
-            echo "→ COPR already up to date, skipping"
-          fi
+          PLAN=$(python3 bin/build_policy.py plan \
+            --upstream "$UPSTREAM" \
+            --latest-nvr "$COPR_VERSION" \
+            --package-changed "$PACKAGE_CHANGED" \
+            --force "$FORCE")
+          echo "Policy plan:"
+          printf '%s\n' "$PLAN"
+          printf '%s\n' "$PLAN" | sed \
+            -e 's/^build=/BUILD=/' \
+            -e 's/^version=/BUILD_VERSION=/' \
+            -e 's/^release=/BUILD_RELEASE=/' \
+            >> "$GITHUB_ENV"
 
-      - name: Patch version into spec file
-        if: env.START_BUILD == 'true'
+      - name: Patch version and release into spec file
+        if: env.BUILD == 'true'
         run: |
-          sed -i "s/^Version:.*/Version:        ${{ env.OPENCODE_BUILD_VERSION }}/" \
+          sed -i \
+            -e "s/^Version:.*/Version:        ${{ env.BUILD_VERSION }}/" \
+            -e "s/^Release:.*/Release:        ${{ env.BUILD_RELEASE }}%{?dist}/" \
             "$GITHUB_WORKSPACE/${{ env.OPENCODE_SPEC }}"
 
       - name: Trigger COPR build for opencode
-        if: env.START_BUILD == 'true'
+        if: env.BUILD == 'true'
         run: |
           echo "Downloading source..."
           spectool -g -C "$GITHUB_WORKSPACE/sources/" "$GITHUB_WORKSPACE/${{ env.OPENCODE_SPEC }}"
@@ -299,17 +364,22 @@ jobs:
             --define "_srcrpmdir $GITHUB_WORKSPACE" \
             $GITHUB_WORKSPACE/${{ env.OPENCODE_SPEC }}
 
-          echo "Starting COPR build for opencode ${{ env.OPENCODE_BUILD_VERSION }}"
+          echo "Starting COPR build for opencode ${{ env.BUILD_VERSION }}"
           copr-cli build "${{ env.COPR_PROJECT }}" $GITHUB_WORKSPACE/*.src.rpm
 
 
 ##############################################################################
-# Job 3: Build opencode1 (legacy v1) if upstream v1 is ahead of COPR
+# Job 4: Build opencode1 (legacy v1) if upstream v1 is ahead of COPR
 ##############################################################################
   BuildOpencode1:
-    needs: GetLatestVersions
+    needs:
+      - GetLatestVersions
+      - DetectPackageChanges
     runs-on: ubuntu-latest
     container: fedora:latest
+    concurrency:
+      group: copr-build-opencode1
+      cancel-in-progress: false
 
     steps:
       - name: Checkout repository
@@ -337,19 +407,14 @@ jobs:
         run: |
           set -euo pipefail
           UPSTREAM="${{ needs.GetLatestVersions.outputs.OPENCODE_V1_VERSION }}"
+          PACKAGE_CHANGED="${{ needs.DetectPackageChanges.outputs.opencode1 }}"
 
           # Skip only this package if the upstream version could not be resolved
           if [ -z "$UPSTREAM" ]; then
             echo "skipping: could not resolve upstream version"
-            echo "START_BUILD=false" >> "$GITHUB_ENV"
-            exit 0
-          fi
-
-          # Force rebuild if requested manually
-          if [ "${{ github.event.inputs.force_rebuild }}" = "true" ]; then
-            echo "Force rebuild requested — skipping version check"
-            echo "START_BUILD=true" >> "$GITHUB_ENV"
-            echo "OPENCODE_V1_BUILD_VERSION=$UPSTREAM" >> "$GITHUB_ENV"
+            echo "BUILD=false" >> "$GITHUB_ENV"
+            echo "BUILD_VERSION=" >> "$GITHUB_ENV"
+            echo "BUILD_RELEASE=0" >> "$GITHUB_ENV"
             exit 0
           fi
 
@@ -362,26 +427,34 @@ jobs:
           echo "Upstream : $UPSTREAM"
           echo "COPR     : ${COPR_VERSION:-<none>}"
 
-          # Normalise to zero-padded integers for comparison (handles x.y.z)
-          norm() { echo "$1" | awk -F. '{printf "%05d%05d%05d\n", $1, $2, $3}'; }
+          # Manual force input is empty on push/schedule events; treat only
+          # an explicit "true" as a force rebuild.
+          FORCE="${{ github.event.inputs.force_rebuild }}"
+          [ "$FORCE" = "true" ] || FORCE=false
 
-          if [ -z "$COPR_VERSION" ] || [ "$(norm "$UPSTREAM")" -gt "$(norm "${COPR_VERSION%-*}")" ]; then
-            echo "START_BUILD=true" >> "$GITHUB_ENV"
-            echo "OPENCODE_V1_BUILD_VERSION=$UPSTREAM" >> "$GITHUB_ENV"
-            echo "→ COPR build needed"
-          else
-            echo "START_BUILD=false" >> "$GITHUB_ENV"
-            echo "→ COPR already up to date, skipping"
-          fi
+          PLAN=$(python3 bin/build_policy.py plan \
+            --upstream "$UPSTREAM" \
+            --latest-nvr "$COPR_VERSION" \
+            --package-changed "$PACKAGE_CHANGED" \
+            --force "$FORCE")
+          echo "Policy plan:"
+          printf '%s\n' "$PLAN"
+          printf '%s\n' "$PLAN" | sed \
+            -e 's/^build=/BUILD=/' \
+            -e 's/^version=/BUILD_VERSION=/' \
+            -e 's/^release=/BUILD_RELEASE=/' \
+            >> "$GITHUB_ENV"
 
-      - name: Patch version into spec file
-        if: env.START_BUILD == 'true'
+      - name: Patch version and release into spec file
+        if: env.BUILD == 'true'
         run: |
-          sed -i "s/^Version:.*/Version:        ${{ env.OPENCODE_V1_BUILD_VERSION }}/" \
+          sed -i \
+            -e "s/^Version:.*/Version:        ${{ env.BUILD_VERSION }}/" \
+            -e "s/^Release:.*/Release:        ${{ env.BUILD_RELEASE }}%{?dist}/" \
             "$GITHUB_WORKSPACE/${{ env.OPENCODE1_SPEC }}"
 
       - name: Trigger COPR build for opencode1
-        if: env.START_BUILD == 'true'
+        if: env.BUILD == 'true'
         run: |
           echo "Downloading source..."
           spectool -g -C "$GITHUB_WORKSPACE/sources/" "$GITHUB_WORKSPACE/${{ env.OPENCODE1_SPEC }}"
@@ -393,17 +466,22 @@ jobs:
             --define "_srcrpmdir $GITHUB_WORKSPACE" \
             $GITHUB_WORKSPACE/${{ env.OPENCODE1_SPEC }}
 
-          echo "Starting COPR build for opencode1 ${{ env.OPENCODE_V1_BUILD_VERSION }}"
+          echo "Starting COPR build for opencode1 ${{ env.BUILD_VERSION }}"
           copr-cli build "${{ env.COPR_PROJECT }}" $GITHUB_WORKSPACE/*.src.rpm
 
 
 ##############################################################################
-# Job 4: Build greywall if upstream is ahead of COPR
+# Job 5: Build greywall if upstream is ahead of COPR
 ##############################################################################
   BuildGreywall:
-    needs: GetLatestVersions
+    needs:
+      - GetLatestVersions
+      - DetectPackageChanges
     runs-on: ubuntu-latest
     container: fedora:latest
+    concurrency:
+      group: copr-build-greywall
+      cancel-in-progress: false
 
     steps:
       - name: Checkout repository
@@ -431,19 +509,14 @@ jobs:
         run: |
           set -euo pipefail
           UPSTREAM="${{ needs.GetLatestVersions.outputs.GREYWALL_VERSION }}"
+          PACKAGE_CHANGED="${{ needs.DetectPackageChanges.outputs.greywall }}"
 
           # Skip only this package if the upstream version could not be resolved
           if [ -z "$UPSTREAM" ]; then
             echo "skipping: could not resolve upstream version"
-            echo "START_BUILD=false" >> "$GITHUB_ENV"
-            exit 0
-          fi
-
-          # Force rebuild if requested manually
-          if [ "${{ github.event.inputs.force_rebuild }}" = "true" ]; then
-            echo "Force rebuild requested — skipping version check"
-            echo "START_BUILD=true" >> "$GITHUB_ENV"
-            echo "GREYWALL_BUILD_VERSION=$UPSTREAM" >> "$GITHUB_ENV"
+            echo "BUILD=false" >> "$GITHUB_ENV"
+            echo "BUILD_VERSION=" >> "$GITHUB_ENV"
+            echo "BUILD_RELEASE=0" >> "$GITHUB_ENV"
             exit 0
           fi
 
@@ -456,25 +529,34 @@ jobs:
           echo "Upstream : $UPSTREAM"
           echo "COPR     : ${COPR_VERSION:-<none>}"
 
-          norm() { echo "$1" | awk -F. '{printf "%05d%05d%05d\n", $1, $2, $3}'; }
+          # Manual force input is empty on push/schedule events; treat only
+          # an explicit "true" as a force rebuild.
+          FORCE="${{ github.event.inputs.force_rebuild }}"
+          [ "$FORCE" = "true" ] || FORCE=false
 
-          if [ -z "$COPR_VERSION" ] || [ "$(norm "$UPSTREAM")" -gt "$(norm "${COPR_VERSION%-*}")" ]; then
-            echo "START_BUILD=true"  >> "$GITHUB_ENV"
-            echo "GREYWALL_BUILD_VERSION=$UPSTREAM" >> "$GITHUB_ENV"
-            echo "→ COPR build needed"
-          else
-            echo "START_BUILD=false" >> "$GITHUB_ENV"
-            echo "→ COPR already up to date, skipping"
-          fi
+          PLAN=$(python3 bin/build_policy.py plan \
+            --upstream "$UPSTREAM" \
+            --latest-nvr "$COPR_VERSION" \
+            --package-changed "$PACKAGE_CHANGED" \
+            --force "$FORCE")
+          echo "Policy plan:"
+          printf '%s\n' "$PLAN"
+          printf '%s\n' "$PLAN" | sed \
+            -e 's/^build=/BUILD=/' \
+            -e 's/^version=/BUILD_VERSION=/' \
+            -e 's/^release=/BUILD_RELEASE=/' \
+            >> "$GITHUB_ENV"
 
-      - name: Patch version into spec file
-        if: env.START_BUILD == 'true'
+      - name: Patch version and release into spec file
+        if: env.BUILD == 'true'
         run: |
-          sed -i "s/^Version:.*/Version:        ${{ env.GREYWALL_BUILD_VERSION }}/" \
+          sed -i \
+            -e "s/^Version:.*/Version:        ${{ env.BUILD_VERSION }}/" \
+            -e "s/^Release:.*/Release:        ${{ env.BUILD_RELEASE }}%{?dist}/" \
             "$GITHUB_WORKSPACE/${{ env.GREYWALL_SPEC }}"
 
       - name: Trigger COPR build for greywall
-        if: env.START_BUILD == 'true'
+        if: env.BUILD == 'true'
         run: |
           echo "Downloading source..."
           spectool -g -C "$GITHUB_WORKSPACE/sources/" "$GITHUB_WORKSPACE/${{ env.GREYWALL_SPEC }}"
@@ -486,17 +568,22 @@ jobs:
             --define "_srcrpmdir $GITHUB_WORKSPACE" \
             $GITHUB_WORKSPACE/${{ env.GREYWALL_SPEC }}
 
-          echo "Starting COPR build for greywall ${{ env.GREYWALL_BUILD_VERSION }}"
+          echo "Starting COPR build for greywall ${{ env.BUILD_VERSION }}"
           copr-cli build "${{ env.COPR_PROJECT }}" $GITHUB_WORKSPACE/*.src.rpm
 
 
 ##############################################################################
-# Job 5: Build greyproxy if upstream is ahead of COPR
+# Job 6: Build greyproxy if upstream is ahead of COPR
 ##############################################################################
   BuildGreyproxy:
-    needs: GetLatestVersions
+    needs:
+      - GetLatestVersions
+      - DetectPackageChanges
     runs-on: ubuntu-latest
     container: fedora:latest
+    concurrency:
+      group: copr-build-greyproxy
+      cancel-in-progress: false
 
     steps:
       - name: Checkout repository
@@ -524,19 +611,14 @@ jobs:
         run: |
           set -euo pipefail
           UPSTREAM="${{ needs.GetLatestVersions.outputs.GREYPROXY_VERSION }}"
+          PACKAGE_CHANGED="${{ needs.DetectPackageChanges.outputs.greyproxy }}"
 
           # Skip only this package if the upstream version could not be resolved
           if [ -z "$UPSTREAM" ]; then
             echo "skipping: could not resolve upstream version"
-            echo "START_BUILD=false" >> "$GITHUB_ENV"
-            exit 0
-          fi
-
-          # Force rebuild if requested manually
-          if [ "${{ github.event.inputs.force_rebuild }}" = "true" ]; then
-            echo "Force rebuild requested — skipping version check"
-            echo "START_BUILD=true" >> "$GITHUB_ENV"
-            echo "GREYPROXY_BUILD_VERSION=$UPSTREAM" >> "$GITHUB_ENV"
+            echo "BUILD=false" >> "$GITHUB_ENV"
+            echo "BUILD_VERSION=" >> "$GITHUB_ENV"
+            echo "BUILD_RELEASE=0" >> "$GITHUB_ENV"
             exit 0
           fi
 
@@ -549,25 +631,34 @@ jobs:
           echo "Upstream : $UPSTREAM"
           echo "COPR     : ${COPR_VERSION:-<none>}"
 
-          norm() { echo "$1" | awk -F. '{printf "%05d%05d%05d\n", $1, $2, $3}'; }
+          # Manual force input is empty on push/schedule events; treat only
+          # an explicit "true" as a force rebuild.
+          FORCE="${{ github.event.inputs.force_rebuild }}"
+          [ "$FORCE" = "true" ] || FORCE=false
 
-          if [ -z "$COPR_VERSION" ] || [ "$(norm "$UPSTREAM")" -gt "$(norm "${COPR_VERSION%-*}")" ]; then
-            echo "START_BUILD=true"  >> "$GITHUB_ENV"
-            echo "GREYPROXY_BUILD_VERSION=$UPSTREAM" >> "$GITHUB_ENV"
-            echo "→ COPR build needed"
-          else
-            echo "START_BUILD=false" >> "$GITHUB_ENV"
-            echo "→ COPR already up to date, skipping"
-          fi
+          PLAN=$(python3 bin/build_policy.py plan \
+            --upstream "$UPSTREAM" \
+            --latest-nvr "$COPR_VERSION" \
+            --package-changed "$PACKAGE_CHANGED" \
+            --force "$FORCE")
+          echo "Policy plan:"
+          printf '%s\n' "$PLAN"
+          printf '%s\n' "$PLAN" | sed \
+            -e 's/^build=/BUILD=/' \
+            -e 's/^version=/BUILD_VERSION=/' \
+            -e 's/^release=/BUILD_RELEASE=/' \
+            >> "$GITHUB_ENV"
 
-      - name: Patch version into spec file
-        if: env.START_BUILD == 'true'
+      - name: Patch version and release into spec file
+        if: env.BUILD == 'true'
         run: |
-          sed -i "s/^Version:.*/Version:        ${{ env.GREYPROXY_BUILD_VERSION }}/" \
+          sed -i \
+            -e "s/^Version:.*/Version:        ${{ env.BUILD_VERSION }}/" \
+            -e "s/^Release:.*/Release:        ${{ env.BUILD_RELEASE }}%{?dist}/" \
             "$GITHUB_WORKSPACE/${{ env.GREYPROXY_SPEC }}"
 
       - name: Trigger COPR build for greyproxy
-        if: env.START_BUILD == 'true'
+        if: env.BUILD == 'true'
         run: |
           echo "Downloading source..."
           spectool -g -C "$GITHUB_WORKSPACE/sources/" "$GITHUB_WORKSPACE/${{ env.GREYPROXY_SPEC }}"
@@ -579,5 +670,5 @@ jobs:
             --define "_srcrpmdir $GITHUB_WORKSPACE" \
             $GITHUB_WORKSPACE/${{ env.GREYPROXY_SPEC }}
 
-          echo "Starting COPR build for greyproxy ${{ env.GREYPROXY_BUILD_VERSION }}"
+          echo "Starting COPR build for greyproxy ${{ env.BUILD_VERSION }}"
           copr-cli build "${{ env.COPR_PROJECT }}" $GITHUB_WORKSPACE/*.src.rpm
