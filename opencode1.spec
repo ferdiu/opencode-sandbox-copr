@@ -73,6 +73,9 @@ BuildRequires:  checkpolicy
 # pulling them here guarantees the sandbox layer is available.
 Requires:       bubblewrap
 Requires:       socat
+# update-alternatives is called from the main package's scriptlets
+Requires(post): alternatives
+Requires(postun): alternatives
 # Legacy OpenCode v1. Mutually exclusive with the current v2 package
 # (opencode): both ship /usr/bin/opencode; switch with:
 #   sudo dnf swap opencode1 opencode
@@ -236,6 +239,34 @@ install -d %{buildroot}%{_bindir}
 echo "NOTE: opencode1 is the legacy OpenCode v1 line." >&2
 echo "      For OpenCode v2: sudo dnf swap opencode1 opencode" >&2
 
+# Register alternatives for /usr/bin/opencode. Higher priority means preferred by auto mode.
+# Priorities: non-baseline (default opencode) = 100, baseline = 90
+update-alternatives --install \
+    /usr/bin/opencode opencode \
+    %{_libexecdir}/opencode1/opencode-launch 50
+# Individual candidates as slave entries (not replacing launcher); we register them too so admin can switch to them*
+
+update-alternatives --install \
+    /usr/bin/opencode opencode \
+    %{_libexecdir}/opencode1/opencode 100
+update-alternatives --install \
+    /usr/bin/opencode opencode \
+    %{_libexecdir}/opencode1/opencode-baseline 90
+
+# Fresh installs default to the launcher; upgrades keep the admin's selection.
+if [ "$1" -eq 1 ]; then
+    update-alternatives --set \
+        opencode %{_libexecdir}/opencode1/opencode-launch >/dev/null 2>&1 || :
+fi
+
+%postun
+if [ "$1" -eq 0 ]; then
+    # Remove alternatives entries on package removal
+    update-alternatives --remove opencode %{_libexecdir}/opencode1/opencode-launch >/dev/null 2>&1 || :
+    update-alternatives --remove opencode %{_libexecdir}/opencode1/opencode >/dev/null 2>&1 || :
+    update-alternatives --remove opencode %{_libexecdir}/opencode1/opencode-baseline >/dev/null 2>&1 || :
+fi
+
 
 ##############################################################################
 # %files — main
@@ -263,33 +294,11 @@ echo "  sudo semodule -i opencode-local.pp"
 echo "  sudo semanage permissive -d opencode_t   # enable enforcement"
 echo ""
 
-# Register alternatives for /usr/bin/opencode. Higher priority means preferred by auto mode.
-# Priorities: non-baseline (default opencode) = 100, baseline = 90
-update-alternatives --install \
-    /usr/bin/opencode opencode \
-    %{_libexecdir}/opencode1/opencode-launch 50
-# Individual candidates as slave entries (not replacing launcher); we register them too so admin can switch to them*
-
-update-alternatives --install \
-    /usr/bin/opencode opencode \
-    %{_libexecdir}/opencode1/opencode 100
-update-alternatives --install \
-    /usr/bin/opencode opencode \
-    %{_libexecdir}/opencode1/opencode-baseline 90
-
-# Ensure /usr/bin/opencode points to the launcher (we installed launcher as the primary*
-update-alternatives --set \
-    opencode %{_libexecdir}/opencode1/opencode-launch >/dev/null 2>&1 || :
-
 %postun selinux
 if [ "$1" -eq 0 ]; then
     # Unload SELinux policy
     semodule -r opencode 2>/dev/null || :
     semanage permissive -d opencode_t 2>/dev/null || :
-    # Remove alternatives entries on package removal
-    update-alternatives --remove opencode %{_libexecdir}/opencode1/opencode-launch >/dev/null 2>&1 || :
-    update-alternatives --remove opencode %{_libexecdir}/opencode1/opencode >/dev/null 2>&1 || :
-    update-alternatives --remove opencode %{_libexecdir}/opencode1/opencode-baseline >/dev/null 2>&1 || :
 fi
 
 
